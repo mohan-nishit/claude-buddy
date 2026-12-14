@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  shellcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint shell scripts
+        # shellcheck is preinstalled on the Ubuntu runners.
+        run: shellcheck --version && shellcheck -x -S warning scripts/*.sh scripts/buddy-run hooks/*.sh examples/*/*.sh Tests/buddy-run/run.sh
+
+  build:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode
+        # The newest non-beta Xcode on the runner. Exporting SDKROOT makes build.sh skip its
+        # Command Line Tools SDK lookup (see the note in scripts/build.sh).
+        run: |
+          xcode=$(find /Applications -maxdepth 1 -name 'Xcode_*.app' ! -iname '*beta*' | sort -V | tail -1)
+          [ -n "$xcode" ] || xcode=/Applications/Xcode.app
+          sudo xcode-select -s "$xcode"
+          echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+          xcodebuild -version
+          swift --version
+
+      - name: Build
+        run: scripts/build.sh
+
+      - name: Test
+        run: |
+          if [ -f scripts/test.sh ]; then
+            bash scripts/test.sh
+          else
+            echo "No scripts/test.sh yet; skipping tests."
+          fi
+
+      - name: Render snapshots
+        # Both exit 1 when a buddy draws nothing in some state, or a sheet fails to render or write.
+        run: |
+          mkdir -p build/snapshots
+          build/ClaudeBuddy.app/Contents/MacOS/ClaudeBuddy --snapshot build/snapshots
+          build/ClaudeBuddy.app/Contents/MacOS/ClaudeBuddy --gallery build/snapshots/gallery.png
+          ls -l build/snapshots
+          ls build/snapshots/*.png >/dev/null
+
+      - name: Upload snapshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: buddy-snapshots
+          path: build/snapshots/*.png
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: .build/last-build.log
+          if-no-files-found: ignore

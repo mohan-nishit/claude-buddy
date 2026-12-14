@@ -1,0 +1,7 @@
+{
+  "statusLine" : {
+    "command" : "~\/bin\/status.sh",
+    "type" : "command"
+  },
+  "theme" : "dark"
+}

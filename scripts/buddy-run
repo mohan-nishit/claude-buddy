@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# buddy-run: shows any command on Claude Buddy as a job, beside your Claude Code sessions.
+#
+#   buddy-run [--name NAME] [--] command [args...]      e.g.  buddy-run make test
+#
+# The job shows as Working while the command runs, Done when it exits 0, and Oops! when it fails,
+# with its exit code. Clicking it jumps back to this terminal tab, as for a Claude Code session.
+# A command that finishes within BUDDY_RUN_MIN_SECONDS (default 3) isn't shown at all, and neither
+# is one you stop yourself (ctrl-C, or a signal sent to buddy-run): you're right there.
+#
+# The command runs as it would without buddy-run: the same stdin, stdout and stderr, and the same
+# exit status, or the same signal. buddy-run prints nothing of its own, and works the same whether
+# or not the app is running. Signals from the terminal (ctrl-C, ctrl-\, ctrl-Z, closing the tab) go
+# to the command directly; TERM and HUP sent to buddy-run itself are passed on to it.
+#
+# The job is named after the program (its file name), plus the first argument when that is a plain
+# lowercase word, like a subcommand: "make test", "npm run", "cargo build". No other argument is
+# ever sent, since arguments may hold secrets. --name NAME names the job instead.
+#
+# Events go through claude-buddy-hook.sh (next to this script, in ../hooks, or in ~/.claude-buddy),
+# which adds the terminal and the git branch and posts them to the app in the background. The
+# protocol is in docs/PROTOCOL.md ("Jobs").
+
+name=''
+while [ $# -gt 0 ]; do
+  case $1 in
+    --name) [ $# -ge 2 ] || break; name=$2; shift 2 ;;
+    --name=*) name=${1#--name=}; shift ;;
+    -h|--help) sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --) shift; break ;;
+    *) break ;;
+  esac
+done
+if [ $# -eq 0 ] || [ "$1" = --name ]; then
+  echo "usage: buddy-run [--name NAME] [--] command [args...]" >&2
+  exit 2
+fi
+
+# The hook script, following symlinks to this script (so a link in ~/bin works too).
+self=$0
+case $self in */*) ;; *) self=./$self ;; esac
+while [ -L "$self" ]; do
+  link=$(readlink "$self")
+  case $link in /*) self=$link ;; *) self=${self%/*}/$link ;; esac
+done
+here=$(cd "${self%/*}" 2>/dev/null && pwd)
+hook=''
+for h in ${here:+"$here/claude-buddy-hook.sh" "$here/../hooks/claude-buddy-hook.sh"} "$HOME/.claude-buddy/claude-buddy-hook.sh"; do
+  if [ -x "$h" ]; then hook=$h; break; fi
+done
+
+# A JSON string, escaped as the hook does it.
+json_string() {
+  local LC_ALL=C v=$1
+  v=${v//\\/\\\\}
+  v=${v//\"/\\\"}
+  v=${v//$'\n'/\\n}
+  v=${v//$'\r'/\\r}
+  v=${v//$'\t'/\\t}
+  v=${v//[$'\001'-$'\037']/}
+  printf '"%s"' "$v"
+}
+
+if [ -z "$name" ]; then
+  name=${1##*/}
+  name=${name//[^A-Za-z0-9._+-]/}
+  name=${name:0:32}
+  [[ ${2-} =~ ^[a-z][a-z_:-]{0,23}$ ]] && name="$name $2"
+fi
+fields="\"cwd\":$(json_string "$PWD"),\"kind\":\"job\",\"command\":$(json_string "${name:0:64}")"
+id="job-$$-$(date +%s)"
+
+send() { # send <hook_event_name> [more json fields]
+  [ -n "$hook" ] || return 0
+  printf '{"hook_event_name":"%s","session_id":"%s",%s%s}' "$1" "$id" "$fields" "${2:+,$2}" |
+    "$hook" >/dev/null 2>&1 || true
+}
+
+min=${BUDDY_RUN_MIN_SECONDS:-3}
+case $min in ''|*[!0-9]*) min=3 ;; esac
+
+# In the background: the start event once the command has run for $min seconds, then the same
+# again every 5 minutes as a heartbeat, so the app can drop a job whose buddy-run was killed
+# outright. It waits by reading a pipe from buddy-run, which writes a line when the command is
+# done (so no signal can be missed); if buddy-run dies instead, the pipe closes. Exits 10 if it
+# sent the start, 11 if not.
+report() {
+  local parent=$$
+  trap '' INT QUIT TERM HUP   # buddy-run tells it when to stop, after the command
+  if [ "$min" -gt 0 ] && read -r -t "$min" _; then exit 11; fi
+  kill -0 "$parent" 2>/dev/null || exit 11
+  send UserPromptSubmit
+  until read -r -t 300 _; do
+    kill -0 "$parent" 2>/dev/null || break   # the pipe closed: buddy-run is gone
+    send UserPromptSubmit
+  done
+  exit 10
+}
+reporter=''
+if dir=$(mktemp -d "${TMPDIR:-/tmp}/buddy-run.XXXXXX" 2>/dev/null); then
+  if mkfifo "$dir/done" 2>/dev/null; then
+    report < "$dir/done" >/dev/null 2>&1 &
+    reporter=$!
+    exec 3> "$dir/done"
+  fi
+  rm -rf "$dir"
+fi
+
+# Run the command. Started in the background, so that TERM and HUP sent to buddy-run can be passed
+# on, but with ctrl-C and ctrl-\ put back (bash makes background commands ignore them) and stdin
+# kept. Without perl, in the foreground: the same, except that TERM and HUP wait for the command.
+signal='' got='' child=''
+for sig in INT QUIT TERM HUP; do
+  # shellcheck disable=SC2064  # $sig is meant to be expanded now
+  trap "got=1 signal=$sig; case $sig in TERM|HUP) [ -n \"\$child\" ] && kill -$sig \"\$child\" 2>/dev/null ;; esac" "$sig"
+done
+if [ -x /usr/bin/perl ]; then
+  /usr/bin/perl -e '$SIG{INT} = $SIG{QUIT} = "DEFAULT"; exec { $ARGV[0] } @ARGV;
+    print STDERR "buddy-run: $ARGV[0]: ", ($!{ENOENT} ? "command not found" : $!), "\n"; exit($!{ENOENT} ? 127 : 126)' \
+    -- "$@" <&0 3>&- &
+  child=$!
+  status=''
+  while :; do
+    got=''
+    wait "$child"; s=$?
+    # A signal for buddy-run interrupts wait; wait again for the command itself (a second wait
+    # for a command already collected gives 127, so keep the status from the first).
+    if [ -n "$got" ] && [ "$s" -gt 128 ]; then status=$s; continue; fi
+    [ "$s" -eq 127 ] && [ -n "$status" ] || status=$s
+    break
+  done
+else
+  "$@" 3>&-
+  status=$?
+fi
+
+started=11
+if [ -n "$reporter" ]; then
+  echo finished >&3
+  exec 3>&-
+  wait "$reporter"
+  started=$?
+fi
+if [ "$started" -eq 10 ]; then
+  if [ -n "$signal" ]; then
+    send SessionEnd '"reason":"interrupted"'
+  elif [ "$status" -eq 0 ]; then
+    send Stop '"exit_code":0'
+  else
+    send StopFailure "\"exit_code\":$status"
+  fi
+fi
+
+# Die of the same signal as the command, so whatever runs buddy-run sees it as the command's.
+if [ -n "$signal" ] && [ "$status" -gt 128 ] && [ "$(kill -l "$status" 2>/dev/null)" = "$signal" ]; then
+  trap - "$signal"
+  kill -s "$signal" $$
+fi
+exit "$status"

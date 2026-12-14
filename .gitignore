@@ -1,0 +1,5 @@
+.build/
+build/
+# Buddy packs live in their own repositories (see Sources/ClaudeBuddy/Packs/README.md).
+Sources/ClaudeBuddy/Packs/*
+!Sources/ClaudeBuddy/Packs/README.md

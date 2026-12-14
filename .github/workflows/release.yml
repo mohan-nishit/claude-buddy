@@ -1,0 +1,119 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      # Developer ID signing and notarization run only when these secrets are set (see
+      # CONTRIBUTING.md); otherwise the app is signed ad hoc, as before.
+      HAS_SIGNING: ${{ secrets.MACOS_CERTIFICATE != '' && secrets.MACOS_SIGNING_IDENTITY != '' }}
+      HAS_NOTARY: ${{ secrets.NOTARY_APPLE_ID != '' && secrets.NOTARY_PASSWORD != '' && secrets.NOTARY_TEAM_ID != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode
+        # Same as ci.yml: the newest non-beta Xcode, and SDKROOT so build.sh uses its SDK.
+        run: |
+          xcode=$(find /Applications -maxdepth 1 -name 'Xcode_*.app' ! -iname '*beta*' | sort -V | tail -1)
+          [ -n "$xcode" ] || xcode=/Applications/Xcode.app
+          sudo xcode-select -s "$xcode"
+          echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+          xcodebuild -version
+
+      - name: Build
+        # Universal: Apple silicon and Intel.
+        run: UNIVERSAL=1 scripts/build.sh
+
+      - name: Test
+        run: |
+          if [ -f scripts/test.sh ]; then
+            bash scripts/test.sh
+          else
+            echo "No scripts/test.sh yet; skipping tests."
+          fi
+
+      - name: Import signing certificate
+        if: env.HAS_SIGNING == 'true'
+        # Into a throwaway keychain, deleted with the runner.
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password=$(uuidgen)
+          echo "$MACOS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          rm "$RUNNER_TEMP/certificate.p12"
+
+      - name: Package
+        id: package
+        env:
+          TAG: ${{ github.ref_name }}
+          SIGN_IDENTITY: ${{ env.HAS_SIGNING == 'true' && secrets.MACOS_SIGNING_IDENTITY || '' }}
+          NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+          NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
+          NOTARY_TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
+        run: |
+          zip=$(scripts/package-release.sh "$TAG" | tail -1)
+          echo "zip=$zip" >> "$GITHUB_OUTPUT"
+          unzip -l "$zip"
+
+      - name: Homebrew cask
+        # The sha256 and a filled-in cask for the tap (see packaging/homebrew/README.md), in the run summary.
+        env:
+          TAG: ${{ github.ref_name }}
+          ZIP: ${{ steps.package.outputs.zip }}
+          REPO: ${{ github.repository }}
+        run: |
+          sha=$(shasum -a 256 "$ZIP" | cut -d' ' -f1)
+          echo "sha256 $sha"
+          {
+            echo "### Homebrew cask"
+            echo
+            echo "\`$(basename "$ZIP")\` sha256: \`$sha\`"
+            echo
+            echo '```ruby'
+            sed -e "s|@VERSION@|${TAG#v}|" -e "s|@SHA256@|$sha|" -e "s|@REPO@|$REPO|" packaging/homebrew/claude-buddy.rb
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          ZIP: ${{ steps.package.outputs.zip }}
+        run: |
+          prerelease=()
+          case "$TAG" in *-*) prerelease=(--prerelease) ;; esac
+          cat > "$RUNNER_TEMP/notes.md" <<'EOF'
+          Unzip, move `ClaudeBuddy.app` to `~/Applications` and open it. Its **Setup & Health** window connects Claude Code (or run `scripts/install-hooks.sh` from the unzipped folder).
+
+          EOF
+          if [ "$HAS_SIGNING" = true ] && [ "$HAS_NOTARY" = true ]; then
+            echo 'Signed with a Developer ID and notarized by Apple.' >> "$RUNNER_TEMP/notes.md"
+          else
+            cat >> "$RUNNER_TEMP/notes.md" <<'EOF'
+          The app is not notarized, so macOS blocks the first launch. Either run
+          `xattr -dr com.apple.quarantine ~/Applications/ClaudeBuddy.app`, or right-click the app and choose **Open**.
+          EOF
+          fi
+          echo 'Universal: runs on Apple silicon and Intel Macs. See the README'"'"'s "Install a prebuilt release" section for details.' >> "$RUNNER_TEMP/notes.md"
+          gh release create "$TAG" "$ZIP" \
+            --title "Claude Buddy $TAG" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            --generate-notes \
+            --verify-tag \
+            "${prerelease[@]}"

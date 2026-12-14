@@ -1,0 +1,14 @@
+SessionStart
+UserPromptSubmit
+PreToolUse
+PermissionRequest
+PostToolUse
+PostToolUseFailure
+Notification
+SubagentStart
+SubagentStop
+PreCompact
+PostCompact
+Stop
+StopFailure
+SessionEnd
