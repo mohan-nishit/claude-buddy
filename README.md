@@ -111,7 +111,16 @@ No Swift toolchain needed. Releases are universal: they run on Apple silicon and
 
    It copies the hook to `~/.claude-buddy/`, so you can delete the folder afterwards. The app carries its own copy of the scripts too, in `ClaudeBuddy.app/Contents/Resources/scripts/` (`uninstall-hooks.sh` is there for later).
 
-**With Homebrew**, if the project has a tap (see [packaging/homebrew](packaging/homebrew/README.md)): `brew install --cask <owner>/tap/claude-buddy`, then open the app and use **Setup & Health…** to connect Claude Code.
+**With Homebrew:**
+
+```sh
+brew tap shivamsingh262/tap
+brew trust shivamsingh262/tap   # Homebrew 7 and later only load casks from trusted taps
+brew install --cask claude-buddy
+xattr -dr com.apple.quarantine /Applications/ClaudeBuddy.app   # not notarized: see step 3 above
+```
+
+Then open the app and use **Setup & Health…** to connect Claude Code. How the cask is kept up to date is in [packaging/homebrew](packaging/homebrew/README.md).
 
 ## Build and run
 
