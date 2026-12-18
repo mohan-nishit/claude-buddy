@@ -74,7 +74,8 @@ log="$SCRATCH/requests"
 listener=$!
 disown "$listener"
 sleep 1
-br sh -c 'sleep 1.5; exit 3' secret-token --password=hunter2; s=$?
+# TERM_PROGRAM set, so a terminal header goes out even without a tty (as on CI, where curl drops empty headers).
+TERM_PROGRAM=Apple_Terminal br sh -c 'sleep 1.5; exit 3' secret-token --password=hunter2; s=$?
 [[ $s == 3 ]] || fail "exit 3 came back as $s"
 sleep 1.5
 grep -q '"hook_event_name":"UserPromptSubmit"' "$log" || fail "no start event"
@@ -82,7 +83,7 @@ grep -q '"hook_event_name":"StopFailure"' "$log" || fail "no StopFailure for a f
 grep -q '"exit_code":3' "$log" || fail "no exit code"
 grep -q '"kind":"job"' "$log" || fail "no kind"
 grep -q '"command":"sh"' "$log" || fail "the job isn't named after its program"
-grep -q 'X-TTY\|X-Term-Program' "$log" || fail "no terminal headers"
+grep -q 'X-Term-Program: Apple_Terminal' "$log" || fail "no terminal headers"
 grep -q 'secret-token\|hunter2' "$log" && fail "arguments were sent"
 : > "$log"
 HOME="$SCRATCH/home" BUDDY_RUN_MIN_SECONDS=2 "$RUN" sh -c 'sleep 0.5; exit 4'

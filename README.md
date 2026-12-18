@@ -166,7 +166,7 @@ The first time the app starts, and whenever you choose **Setup & Health…** in 
 
 ### The status line bridge
 
-Claude Code runs one [status line](https://code.claude.com/docs/en/statusline) command after each message, and gives it the session's context window use and cost. `hooks/claude-buddy-statusline.sh` (copied to `~/.claude-buddy/`) sits in that place:
+Claude Code runs one [status line](https://code.claude.com/docs/en/statusline) command after each message, and gives it the session's context window use and cost ([what's in that input](https://shivamsingh262.com/notes/claude-code-status-line/#what-claude-code-gives-a-status-line), field by field). `hooks/claude-buddy-statusline.sh` (copied to `~/.claude-buddy/`) sits in that place:
 
 - **Your status line stays as it is.** The install saves your `statusLine` command, byte for byte, in `~/.claude-buddy/statusline-chain` and changes only the `command` in `settings.json` (`padding` and the rest stay). The bridge runs your command with `/bin/sh` on the same input, so its output, and its exit status, are exactly your command's. Uninstalling puts your command back.
 - **With no status line of your own**, it prints a short one: *62% context · $1.40*. (Claude Code hides some keyboard hints in its footer once there's any status line; install with `--no-status-line` to keep things as they were, without context and cost.)
