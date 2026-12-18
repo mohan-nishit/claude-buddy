@@ -16,6 +16,9 @@ jobs:
       # CONTRIBUTING.md); otherwise the app is signed ad hoc, as before.
       HAS_SIGNING: ${{ secrets.MACOS_CERTIFICATE != '' && secrets.MACOS_SIGNING_IDENTITY != '' }}
       HAS_NOTARY: ${{ secrets.NOTARY_APPLE_ID != '' && secrets.NOTARY_PASSWORD != '' && secrets.NOTARY_TEAM_ID != '' }}
+      # The Homebrew tap is updated only when this secret is set: a token that can push to
+      # <owner>/homebrew-tap (the workflow's own token only reaches this repository).
+      HAS_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN != '' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -86,7 +89,7 @@ jobs:
             echo "\`$(basename "$ZIP")\` sha256: \`$sha\`"
             echo
             echo '```ruby'
-            sed -e "s|@VERSION@|${TAG#v}|" -e "s|@SHA256@|$sha|" -e "s|@REPO@|$REPO|" packaging/homebrew/claude-buddy.rb
+            sed -e '/^cask /,$!d' -e "s|@VERSION@|${TAG#v}|" -e "s|@SHA256@|$sha|" -e "s|@REPO@|$REPO|" packaging/homebrew/claude-buddy.rb
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -117,3 +120,30 @@ jobs:
             --generate-notes \
             --verify-tag \
             "${prerelease[@]}"
+
+      - name: Update the Homebrew tap
+        # Writes Casks/claude-buddy.rb in <owner>/homebrew-tap, so `brew upgrade` picks up the release.
+        # Skipped without the token, and for prereleases (v1.2.0-rc.1 and the like).
+        if: env.HAS_TAP_TOKEN == 'true' && !contains(github.ref_name, '-')
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+          TAP: ${{ github.repository_owner }}/homebrew-tap
+          TAG: ${{ github.ref_name }}
+          ZIP: ${{ steps.package.outputs.zip }}
+          REPO: ${{ github.repository }}
+        run: |
+          sha=$(shasum -a 256 "$ZIP" | cut -d' ' -f1)
+          tap="$RUNNER_TEMP/homebrew-tap"
+          git clone --depth 1 "https://x-access-token:${TAP_TOKEN}@github.com/${TAP}.git" "$tap"
+          mkdir -p "$tap/Casks"
+          sed -e '/^cask /,$!d' -e "s|@VERSION@|${TAG#v}|" -e "s|@SHA256@|$sha|" -e "s|@REPO@|$REPO|" \
+            packaging/homebrew/claude-buddy.rb > "$tap/Casks/claude-buddy.rb"
+          cd "$tap"
+          git add Casks/claude-buddy.rb
+          if git diff --cached --quiet; then
+            echo "The tap already has this cask."
+            exit 0
+          fi
+          git -c user.name='github-actions[bot]' -c user.email='41898283+github-actions[bot]@users.noreply.github.com' \
+            commit -m "Brew cask update for claude-buddy version $TAG"
+          git push origin HEAD
